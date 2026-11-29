@@ -197,8 +197,16 @@ app.post('/send-deal', async (req, res) => {
     const jid = groupId.includes('@') ? groupId : `${groupId}@g.us`;
 
     if (imageUrl) {
+      let imagePayload;
+      if (typeof imageUrl === 'string' && imageUrl.startsWith('data:')) {
+        const base64Data = imageUrl.split(';base64,').pop();
+        imagePayload = Buffer.from(base64Data, 'base64');
+      } else {
+        imagePayload = { url: imageUrl };
+      }
+
       await sock.sendMessage(jid, {
-        image: { url: imageUrl },
+        image: imagePayload,
         caption: text
       });
     } else {

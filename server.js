@@ -11,6 +11,7 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
+const zlib = require('zlib');
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
@@ -271,19 +272,94 @@ app.get('/pair', async (req, res) => {
   }
 });
 
+function decodeAuthBundle(rawVal) {
+  const buf = Buffer.from(String(rawVal).trim(), 'base64');
+  let jsonStr;
+  try {
+    jsonStr = zlib.gunzipSync(buf).toString('utf8');
+  } catch (_) {
+    jsonStr = buf.toString('utf8');
+  }
+  const parsed = JSON.parse(jsonStr);
+  if (!parsed || typeof parsed !== 'object' || !parsed['creds.json']) {
+    throw new Error('Bundle inválido: creds.json ausente');
+  }
+  return parsed;
+}
+
+function restoreAuthFromEnvIfNeeded() {
+  const envB64 = process.env.WHATSAPP_AUTH_B64;
+  if (!envB64 || !envB64.trim()) return false;
+  const credsPath = path.join(AUTH_DIR, 'creds.json');
+  if (fs.existsSync(credsPath)) return false;
+  try {
+    const files = decodeAuthBundle(envB64);
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    for (const [name, b64] of Object.entries(files)) {
+      const safeName = path.basename(name);
+      fs.writeFileSync(path.join(AUTH_DIR, safeName), Buffer.from(String(b64), 'base64'));
+    }
+    console.log(`🔑 [WhatsApp] Sessão restaurada via WHATSAPP_AUTH_B64 (${Object.keys(files).length} arquivos).`);
+    return true;
+  } catch (e) {
+    console.error('❌ [WhatsApp] Erro ao restaurar WHATSAPP_AUTH_B64:', e.message);
+    return false;
+  }
+}
+
+// Endpoint seguro para exportar sessão atual compactada (para variável WHATSAPP_AUTH_B64 no Render)
+app.get('/export-auth', (req, res) => {
+  const authHeader = req.headers['apikey'] || req.headers['authorization'] || req.query.apikey;
+  if (authHeader !== API_KEY) {
+    return res.status(401).json({ error: 'Não autorizado. Chave API inválida.' });
+  }
+  if (!fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {
+    return res.status(404).json({ error: 'Nenhuma sessão autenticada em auth_info ainda.' });
+  }
+  try {
+    const files = {};
+    for (const f of fs.readdirSync(AUTH_DIR)) {
+      if (f === 'creds.json' || f.startsWith('app-state-sync-key-') || f.startsWith('pre-key-') || f.startsWith('session-')) {
+        const full = path.join(AUTH_DIR, f);
+        if (fs.statSync(full).isFile()) {
+          files[f] = fs.readFileSync(full).toString('base64');
+        }
+      }
+    }
+    const bundleB64 = zlib.gzipSync(JSON.stringify(files)).toString('base64');
+    res.json({
+      success: true,
+      envVarName: 'WHATSAPP_AUTH_B64',
+      filesCount: Object.keys(files).length,
+      length: bundleB64.length,
+      value: bundleB64
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Endpoint seguro para restaurar sessão autenticada (evita necessidade de QR após restart em nuvem)
 app.post('/restore-auth', async (req, res) => {
   const authHeader = req.headers['apikey'] || req.headers['authorization'];
   if (authHeader !== API_KEY) {
     return res.status(401).json({ error: 'Não autorizado. Chave API inválida.' });
   }
-  const { files } = req.body || {};
-  if (!files || typeof files !== 'object' || !files['creds.json']) {
-    return res.status(400).json({ error: 'Payload inválido: files["creds.json"] é obrigatório.' });
+  const { files, bundle } = req.body || {};
+  let filesMap = files;
+  if (!filesMap && bundle) {
+    try {
+      filesMap = decodeAuthBundle(bundle);
+    } catch (e) {
+      return res.status(400).json({ error: e.message });
+    }
+  }
+  if (!filesMap || typeof filesMap !== 'object' || !filesMap['creds.json']) {
+    return res.status(400).json({ error: 'Payload inválido: files["creds.json"] ou bundle é obrigatório.' });
   }
   try {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
-    for (const [name, b64] of Object.entries(files)) {
+    for (const [name, b64] of Object.entries(filesMap)) {
       const safeName = path.basename(name);
       fs.writeFileSync(path.join(AUTH_DIR, safeName), Buffer.from(String(b64), 'base64'));
     }
@@ -431,6 +507,7 @@ app.post('/send-deal', async (req, res) => {
 });
 
 // Inicia conexão Baileys e servidor Express
+restoreAuthFromEnvIfNeeded();
 connectToWhatsApp();
 app.listen(PORT, () => {
   console.log(`🚀 [Loucura WhatsApp Gateway] Rodando na porta ${PORT}`);

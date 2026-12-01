@@ -18,6 +18,10 @@ app.use(express.json({ limit: '50mb' }));
 const PORT = process.env.PORT || 8080;
 const API_KEY = process.env.AUTHENTICATION_API_KEY || 'LoucuraDeOfertasSecretKey2026';
 const AUTH_DIR = path.join(__dirname, 'auth_info');
+let baileysPkgVersion = 'unknown';
+try {
+  baileysPkgVersion = require('@whiskeysockets/baileys/package.json').version;
+} catch (_) {}
 
 let sock = null;
 let qrCodeData = null;
@@ -25,6 +29,9 @@ let connectionStatus = 'close';
 let knownGroups = new Map();
 let isConnecting = false;
 let reconnectTimer = null;
+let activeWaVersion = null;
+let lastStatusCode = null;
+let lastError = null;
 
 function scheduleReconnect(delayMs = 3000) {
   if (reconnectTimer) return;
@@ -36,15 +43,28 @@ function scheduleReconnect(delayMs = 3000) {
 
 async function getActiveWaVersion() {
   try {
-    const waVer = await fetchLatestWaWebVersion({});
-    if (waVer && Array.isArray(waVer.version) && waVer.version.length === 3) {
+    const waVer = await fetchLatestWaWebVersion({
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+      },
+      timeout: 8000
+    });
+    if (waVer && waVer.isLatest && Array.isArray(waVer.version) && waVer.version.length === 3) {
       return waVer.version;
+    }
+    if (waVer?.error) {
+      console.log('Aviso fetchLatestWaWebVersion:', waVer.error.message || waVer.error);
     }
   } catch (e) {
     console.log('Aviso ao buscar versão live do WhatsApp Web:', e.message);
   }
-  const { version } = await fetchLatestBaileysVersion();
-  return version;
+  try {
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    if (isLatest && Array.isArray(version) && version[2] >= 1056616254) {
+      return version;
+    }
+  } catch (_) {}
+  return [2, 3000, 1056616254];
 }
 
 async function connectToWhatsApp() {
@@ -63,7 +83,8 @@ async function connectToWhatsApp() {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const version = await getActiveWaVersion();
-    console.log(`🔄 [WhatsApp] Conectando usando versão WA Web ${version.join('.')}...`);
+    activeWaVersion = version.join('.');
+    console.log(`🔄 [WhatsApp] Conectando (Baileys ${baileysPkgVersion}) usando versão WA Web ${activeWaVersion}...`);
 
     sock = makeWASocket({
       version,
@@ -82,6 +103,8 @@ async function connectToWhatsApp() {
 
       if (qr) {
         qrCodeData = qr;
+        lastError = null;
+        lastStatusCode = null;
         console.log('⚡ [WhatsApp] Novo QR Code gerado pronto para escaneamento!');
       }
 
@@ -90,6 +113,8 @@ async function connectToWhatsApp() {
         qrCodeData = null;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const errMsg = lastDisconnect?.error?.message || String(lastDisconnect?.error || 'desconhecido');
+        lastStatusCode = statusCode ?? null;
+        lastError = errMsg;
         console.log(`❌ Conexão encerrada (status=${statusCode}): ${errMsg}`);
 
         if (statusCode === DisconnectReason.loggedOut) {
@@ -106,6 +131,8 @@ async function connectToWhatsApp() {
       } else if (connection === 'open') {
         connectionStatus = 'open';
         qrCodeData = null;
+        lastError = null;
+        lastStatusCode = null;
         console.log('🎉 [WhatsApp] Conectado e pronto para disparos com sucesso!');
 
         // Carrega grupos existentes assim que conecta
@@ -166,7 +193,7 @@ app.get('/qrcode', async (req, res) => {
         <p style="color:#64748b;font-size:13px;">WhatsApp > Aparelhos conectados > Conectar um aparelho</p>
         
         <div style="margin:12px auto;padding:12px;display:inline-block;background:#f1f5f9;border-radius:12px;">
-          ${qrImageUrl ? `<img id="qrImg" src="${qrImageUrl}" style="width:260px;height:260px;display:block;" />` : '<div style="width:260px;height:260px;display:flex;align-items:center;justify-content:center;color:#64748b;">Gerando QR Code...</div>'}
+          ${qrImageUrl ? `<img id="qrImg" src="${qrImageUrl}" style="width:260px;height:260px;display:block;" />` : `<div style="width:260px;height:260px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#64748b;padding:12px;box-sizing:border-box;"><div>Gerando QR Code...</div>${lastError ? `<div style="margin-top:8px;font-size:11px;color:#dc2626;">Status ${lastStatusCode || '-'}: ${String(lastError).slice(0, 120)}</div>` : ''}</div>`}
         </div>
         <p style="color:#94a3b8;font-size:11px;margin:4px 0 0 0;">O QR Code atualiza a cada 15 segundos.</p>
 
@@ -239,6 +266,39 @@ app.get('/pair', async (req, res) => {
     res.json({ success: true, pairingCode: code });
   } catch (err) {
     console.error('Erro ao gerar código de pareamento:', err);
+    const detail = lastError ? `${err.message} (${lastStatusCode || ''}: ${lastError})` : err.message;
+    res.status(500).json({ error: detail });
+  }
+});
+
+// Endpoint seguro para restaurar sessão autenticada (evita necessidade de QR após restart em nuvem)
+app.post('/restore-auth', async (req, res) => {
+  const authHeader = req.headers['apikey'] || req.headers['authorization'];
+  if (authHeader !== API_KEY) {
+    return res.status(401).json({ error: 'Não autorizado. Chave API inválida.' });
+  }
+  const { files } = req.body || {};
+  if (!files || typeof files !== 'object' || !files['creds.json']) {
+    return res.status(400).json({ error: 'Payload inválido: files["creds.json"] é obrigatório.' });
+  }
+  try {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    for (const [name, b64] of Object.entries(files)) {
+      const safeName = path.basename(name);
+      fs.writeFileSync(path.join(AUTH_DIR, safeName), Buffer.from(String(b64), 'base64'));
+    }
+    if (sock && sock.ev) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.end(undefined);
+      } catch (_) {}
+      sock = null;
+    }
+    connectionStatus = 'close';
+    qrCodeData = null;
+    scheduleReconnect(500);
+    res.json({ success: true, message: 'Sessão restaurada. Reconectando ao WhatsApp...' });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
@@ -249,7 +309,11 @@ function healthPayload() {
     status: 'online',
     whatsapp: connectionStatus,
     qrcode_available: Boolean(qrCodeData),
-    groups_count: knownGroups.size
+    groups_count: knownGroups.size,
+    baileys_version: baileysPkgVersion,
+    wa_version: activeWaVersion,
+    last_status_code: lastStatusCode,
+    last_error: lastError
   };
 }
 

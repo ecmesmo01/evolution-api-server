@@ -16,9 +16,9 @@ const zlib = require('zlib');
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 
-const PORT = process.env.PORT || 8080;
-const API_KEY = process.env.AUTHENTICATION_API_KEY || 'LoucuraDeOfertasSecretKey2026';
-const AUTH_DIR = path.join(__dirname, 'auth_info');
+const PORT = process.env.WHATSAPP_PORT || process.env.PORT || 8080;
+const API_KEY = process.env.AUTHENTICATION_API_KEY || process.env.WHATSAPP_API_KEY || 'LoucuraDeOfertasSecretKey2026';
+const AUTH_DIR = process.env.WHATSAPP_AUTH_DIR || path.join(__dirname, 'auth_info');
 let baileysPkgVersion = 'unknown';
 try {
   baileysPkgVersion = require('@whiskeysockets/baileys/package.json').version;
